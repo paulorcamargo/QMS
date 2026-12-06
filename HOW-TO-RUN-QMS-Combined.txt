@@ -1,38 +1,59 @@
 HOW TO RUN 1.0-QMS-Combined-OnPrem.ps1
 =======================================
 
-WHAT YOU NEED ON THE OTHER COMPUTER
------------------------------------
-- These two files, in the same folder:
+  PART A - Fix EXISTING projects (that already have QMS lists)
+  PART B - Create a NEW QMS on a project (UPN)
+
+
+WHAT YOU NEED ON THE COMPUTER
+-----------------------------
+- The QMS folder from GitHub (https://github.com/paulorcamargo/QMS), with:
     1.0-QMS-Combined-OnPrem.ps1
-    ProjectSites.csv           (the 30 sites that already have QMS lists)
+    ProjectSites.csv              (the 30 sites that already have QMS lists)
+    Get-QMS-ViewDiagnostics.ps1   (optional, read-only report)
 - Windows PowerShell 5.1 or PowerShell 7.
 - Access to https://epmp2m.coc.ca, signed in to Windows with an account that
   can edit lists on the project sites.
 
+First time on a computer, get a copy of the folder:
 
-STEP 1 - OPEN POWERSHELL AND GO TO THE FOLDER
----------------------------------------------
+    cd C:\Users\<you>
+    git clone https://github.com/paulorcamargo/QMS.git
+
+(No git? Download the ZIP from the GitHub page: Code > Download ZIP, unzip.)
+
+
+STEP 1 - OPEN POWERSHELL AND GO TO THE QMS FOLDER
+-------------------------------------------------
+All commands must run INSIDE the QMS folder, otherwise PowerShell says
+"not recognized" and git says "not a git repository".
+
+    cd "C:\Users\<you>\QMS"
+
 Allow scripts for this PowerShell window only:
 
     Set-ExecutionPolicy -Scope Process Bypass
 
-Go to the folder where you copied the files (change the path to yours):
+Get the latest version of the scripts:
 
-    cd "C:\QMS"
+    git pull
 
-If Windows blocks the copied file, unblock it once:
+If Windows blocks a copied file, unblock it once:
 
     Unblock-File .\1.0-QMS-Combined-OnPrem.ps1
 
 
-STEP 2 - TEST ON ONE EXISTING PROJECT (writes nothing)
-------------------------------------------------------
+==============================================================================
+PART A - FIX EXISTING PROJECTS
+==============================================================================
+
+STEP A1 - TEST ON ONE EXISTING PROJECT (writes nothing)
+-------------------------------------------------------
     .\1.0-QMS-Combined-OnPrem.ps1 -FixOnly -TargetSiteUrls "https://epmp2m.coc.ca/PWA/FM-PLAN-Animal%20Services%20Growth" -DryRun
 
 
-STEP 3 - TEST ON ALL EXISTING PROJECTS (writes nothing)
--------------------------------------------------------
+STEP A2 - TEST ON ALL EXISTING PROJECTS (writes nothing)
+--------------------------------------------------------
     .\1.0-QMS-Combined-OnPrem.ps1 -FixOnly -CsvPath .\ProjectSites.csv -DryRun
 
 The output shows, for each list, what would change:
@@ -47,8 +68,8 @@ A file QMS-Fix-Changes-<date-time>.csv is saved in the same folder with every
 old and new value. Review it before applying.
 
 
-STEP 4 - APPLY THE CHANGES (remove -DryRun)
--------------------------------------------
+STEP A3 - APPLY THE CHANGES (remove -DryRun)
+--------------------------------------------
 One site first, then check it in the browser:
 
     .\1.0-QMS-Combined-OnPrem.ps1 -FixOnly -TargetSiteUrls "https://epmp2m.coc.ca/PWA/FM-PLAN-Animal%20Services%20Growth"
@@ -58,15 +79,81 @@ Then all sites:
     .\1.0-QMS-Combined-OnPrem.ps1 -FixOnly -CsvPath .\ProjectSites.csv
 
 
+STEP A4 - CHECK A SITE (optional, read-only)
+--------------------------------------------
+    .\Get-QMS-ViewDiagnostics.ps1 -SiteUrl "https://epmp2m.coc.ca/PWA/FM-PLAN-Animal%20Services%20Growth"
+
+Saves QMS-ViewDiagnostics-<date-time>.txt listing each list's columns and
+views. Lines starting with "!!" show duplicates.
+
+
+==============================================================================
+PART B - CREATE A NEW QMS ON A PROJECT (UPN)
+==============================================================================
+
+THE SITE ADDRESS
+----------------
+The project site address is the PWA address + the project UPN (site name),
+with spaces written as %20:
+
+    https://epmp2m.coc.ca/PWA/<UPN>
+    e.g. https://epmp2m.coc.ca/PWA/FM-PLAN-Animal%20Services%20Growth
+
+Open the project site in the browser and copy the address up to the site
+name - not the /SitePages/... or /Lists/... part.
+
+
+STEP B1 - PREVIEW (writes nothing)
+----------------------------------
+Asks which option you want (1 Standard, 2 BA, 3 FP):
+
+    .\1.0-QMS-Combined-OnPrem.ps1 -TargetSiteUrls "https://epmp2m.coc.ca/PWA/<UPN>" -DryRun
+
+Or choose the option in the command:
+
+    .\1.0-QMS-Combined-OnPrem.ps1 -Option Standard -TargetSiteUrls "https://epmp2m.coc.ca/PWA/<UPN>" -DryRun
+    .\1.0-QMS-Combined-OnPrem.ps1 -Option BA       -TargetSiteUrls "https://epmp2m.coc.ca/PWA/<UPN>" -DryRun
+    .\1.0-QMS-Combined-OnPrem.ps1 -Option FP       -TargetSiteUrls "https://epmp2m.coc.ca/PWA/<UPN>" -DryRun
+
+The preview should show 13 lists it would create ("would CREATE 'A - ...'"
+to "'M - ...'") and the number of items for each.
+
+
+STEP B2 - CREATE IT (remove -DryRun)
+------------------------------------
+    .\1.0-QMS-Combined-OnPrem.ps1 -Option FP -TargetSiteUrls "https://epmp2m.coc.ca/PWA/<UPN>"
+
+(Use -Option Standard, BA or FP as needed.)
+
+What gets created:
+  - the 13 Appendix A-M lists with all their items, grouped under a Quick
+    Launch heading ("QMS Appendix", "QMS B&A Appendix" or "QMS F&P Appendix")
+  - Check no as 01.02.03, views sorted by it, 200 rows per page, shown once
+  - "Not Applicable" with both N/A and Applicable
+  - a "Reference Links" column in every list, and the link columns as rich
+    text with clickable links
+
+
+SEVERAL NEW PROJECTS AT ONCE
+----------------------------
+Make a CSV (e.g. NewProjects.csv) with a SiteURL column, one site per row:
+
+    SiteURL
+    https://epmp2m.coc.ca/PWA/Project%20One
+    https://epmp2m.coc.ca/PWA/Project%20Two
+
+Then:
+
+    .\1.0-QMS-Combined-OnPrem.ps1 -Option Standard -CsvPath .\NewProjects.csv -DryRun
+    .\1.0-QMS-Combined-OnPrem.ps1 -Option Standard -CsvPath .\NewProjects.csv
+
+
+==============================================================================
 OPTIONAL
---------
+==============================================================================
 Run as a different account (add to any command above):
 
     -Credential (Get-Credential)
-
-Deploy QMS lists to a NEW project (asks Standard, BA or FP):
-
-    .\1.0-QMS-Combined-OnPrem.ps1 -TargetSiteUrls "https://epmp2m.coc.ca/PWA/<project>" -DryRun
 
 Full help:
 
@@ -75,9 +162,12 @@ Full help:
 
 NOTES
 -----
-- Use -FixOnly for existing projects. Do NOT use -Option Standard/BA/FP on them:
-  the three options use different list names, so a site with another set
-  would get a second set of lists.
+- Use -FixOnly for existing projects. Do NOT use -Option Standard/BA/FP on a
+  project that already has QMS lists: the three options use different list
+  names, so it could get a second set of lists.
+- Use ONE option per project.
 - Running the fix again is safe: anything already fixed is skipped.
+- Running a deployment again is safe: lists that already have items are not
+  filled again, so items are not duplicated.
 - Old link values are kept: the Hyperlink column "File Link" is renamed
   "File Link (old)" and hidden from the forms, not deleted.
