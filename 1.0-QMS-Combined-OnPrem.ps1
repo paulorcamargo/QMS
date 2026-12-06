@@ -14,7 +14,7 @@
         2  BA        - Building and Architecture QMS Appendix A-M lists
         3  FP        - Facilities and Places QMS Appendix A-M lists
         4  Fix existing lists only - deploy nothing; fix Check no, default views, the
-           N/A choice and add the Reference Links column on the target sites
+           N/A choice, add the Reference Links column and convert link columns
 
     The three datasets are built in, exactly as they were in scripts 1.1, 1.2 and 1.3. Deployment
     behaves as before (lists, columns, default view columns, items, Quick Launch heading).
@@ -40,6 +40,19 @@
       (FileLinks, Links, More Links, ...) are left as they are.
     - With -FixOnly, a "QMS list" is a custom list whose title matches -QmsListPattern
       ("A - Summary Sheet", "M - Warranty Checklist", ...).
+
+    Link columns (FileLinks, Links, More Links, Links to Shared Folder - see -LinkColumns):
+    - New lists: created as rich text, so a cell can hold several clickable links. Values in
+      the dataset are converted (URLs and \\server\share paths become links).
+    - Existing plain text columns (Links, More Links, Links to Shared Folder) are switched
+      to rich text and each value is rewritten with clickable links; text and line breaks
+      are kept.
+    - Existing Hyperlink columns (FileLinks) cannot change type in SharePoint. A rich text
+      copy "<name>Rich" (e.g. FileLinksRich) is added under the same display name, every
+      link is copied into it with its description, and it takes the old column's place in
+      the default view. The old column is renamed "<name> (old)" and hidden from the
+      forms but NOT deleted, so the original data stays.
+    - Every old value is written to the change log before it is replaced.
 
     Every change is written to QMS-Fix-Changes-<timestamp>.csv in -LogDirectory.
 
@@ -117,6 +130,10 @@ param(
     [string]   $ReferenceLinksColumn = "Reference Links",
     # Do not add the Reference Links column.
     [switch]   $SkipReferenceLinks,
+    # Link columns made rich text with clickable links (internal or display names).
+    [string[]] $LinkColumns       = @('FileLinks', 'Links', 'More Links', 'Links to Shared Folder'),
+    # Leave link columns and their values untouched.
+    [switch]   $SkipLinkConversion,
     # -FixOnly: titles of the lists that count as QMS lists (regular expression).
     [string]   $QmsListPattern    = '^[A-Z] - ',
     # Folder for the change log. Defaults to the script's folder.
@@ -2842,6 +2859,229 @@ function Invoke-QMSReferenceLinksFix {
     return $status
 }
 
+# == Link columns: rich text with clickable links ==============================
+
+# Rich text copy of a Hyperlink column on an existing list: FileLinks -> FileLinksRich.
+$script:RichSuffix = 'Rich'
+
+function Test-QMSLinkColumn {
+    param([string]$InternalName, [string]$DisplayName)
+    foreach ($c in @($LinkColumns)) {
+        if (-not $c) { continue }
+        if ($InternalName -eq $c -or $InternalName -eq ($c -replace ' ', '_x0020_') -or $DisplayName -eq $c) { return $true }
+    }
+    return $false
+}
+
+function Test-LooksLikeHtml {
+    param([string]$Value)
+    return ($Value -match '<\s*/?\s*(a|div|p|br|span|font|b|i|u|ul|ol|li|table)\b')
+}
+
+function Get-LinkHref {
+    param([string]$Address)
+    if ($Address -match '^\\\\')     { return 'file:' + ($Address -replace '\\', '/') }   # \\srv\share -> file://srv/share
+    if ($Address -match '^(?i)www\.') { return "http://$Address" }
+    return $Address
+}
+
+# Plain text -> HTML: text kept (encoded), line breaks kept, URLs / UNC paths made clickable.
+function ConvertTo-LinkHtml {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $Text }
+    $evaluator = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($m)
+        $u = $m.Value; $tail = ''
+        while ($u.Length -gt 1 -and '.,;:)]!?'.IndexOf($u[$u.Length - 1]) -ge 0) {
+            $tail = $u.Substring($u.Length - 1) + $tail
+            $u    = $u.Substring(0, $u.Length - 1)
+        }
+        $href = Get-LinkHref ([System.Net.WebUtility]::HtmlDecode($u))
+        return ('<a href="{0}" target="_blank">{1}</a>{2}' -f [System.Net.WebUtility]::HtmlEncode($href), $u, $tail)
+    }
+    $lines = foreach ($line in ($Text.Trim() -split "\r?\n")) {
+        $enc = [System.Net.WebUtility]::HtmlEncode($line.TrimEnd())
+        [regex]::Replace($enc, '(?i)(https?://[^\s<>"]+|\\\\[^\s<>"]+|www\.[^\s<>"]+)', $evaluator)
+    }
+    return '<div>' + ($lines -join '<br>') + '</div>'
+}
+
+# Hyperlink value -> HTML link (description as text).
+function ConvertTo-UrlHtml {
+    param([string]$Url, [string]$Description)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $null }
+    $text = if ([string]::IsNullOrWhiteSpace($Description)) { $Url } else { $Description }
+    return ('<div><a href="{0}" target="_blank">{1}</a></div>' -f
+            [System.Net.WebUtility]::HtmlEncode((Get-LinkHref $Url)), [System.Net.WebUtility]::HtmlEncode($text))
+}
+
+function New-RichNoteFieldXml {
+    param([string]$Name, [string]$DisplayName, [string]$Description)
+    $doc = New-Object System.Xml.XmlDocument
+    $el  = $doc.CreateElement('Field')
+    foreach ($kv in ([ordered]@{
+        Type = 'Note'; DisplayName = $DisplayName; Name = $Name; StaticName = $Name; Required = 'FALSE'
+        NumLines = '6'; RichText = 'TRUE'; RichTextMode = 'FullHtml'; IsolateStyles = 'TRUE'
+        Sortable = 'FALSE'; AppendOnly = 'FALSE'; Group = 'QMS'
+    }).GetEnumerator()) { [void]$el.SetAttribute($kv.Key, $kv.Value) }
+    if ($Description) { [void]$el.SetAttribute('Description', $Description) }
+    [void]$doc.AppendChild($el)
+    return $el.OuterXml
+}
+
+# Field XML with rich text switched on, or $null when it already is.
+function Set-RichTextFieldXml {
+    param([string]$SchemaXml)
+    $el = ([xml]$SchemaXml).DocumentElement
+    if ($el.GetAttribute('RichText') -eq 'TRUE' -and $el.GetAttribute('RichTextMode') -eq 'FullHtml') { return $null }
+    [void]$el.SetAttribute('RichText', 'TRUE')
+    [void]$el.SetAttribute('RichTextMode', 'FullHtml')
+    [void]$el.SetAttribute('IsolateStyles', 'TRUE')
+    return $el.OuterXml
+}
+
+# Converts the link columns of one existing list. Returns counts.
+function Invoke-QMSLinkColumnsFix {
+    param([string]$SiteUrl, [string]$ListId, [string]$ListTitle, [switch]$Preview)
+
+    $res      = [PSCustomObject]@{ Columns = 0; Values = 0; Failed = 0 }
+    $listPath = "_api/web/lists(guid'$ListId')"
+    $fields   = @(Get-SPFields -SiteUrl $SiteUrl -ListId $ListId)
+    $byName   = @{}
+    foreach ($f in $fields) { $byName[[string]$f.InternalName] = $f }
+    $entityType = $null
+    $wouldStatus = if ($Preview) { 'WouldConvert' } else { 'Converted' }
+
+    foreach ($f in $fields) {
+        if ($f.ReadOnlyField -or $f.Hidden) { continue }
+        $internal = [string]$f.InternalName
+        $type     = [string]$f.TypeAsString
+        if (-not (Test-QMSLinkColumn -InternalName $internal -DisplayName ([string]$f.Title))) { continue }
+        # A FileLinksRich copy is handled together with its Hyperlink column.
+        if ($internal.EndsWith($script:RichSuffix) -and $byName.Contains($internal.Substring(0, $internal.Length - $script:RichSuffix.Length))) { continue }
+        if (-not $entityType) {
+            $entityType = [string](Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath`?`$select=ListItemEntityTypeFullName").ListItemEntityTypeFullName
+        }
+
+        if ($type -eq 'Note') {
+            # -- Plain text column: switch to rich text, then rewrite values -------
+            $xml = Set-RichTextFieldXml ([string]$f.SchemaXml)
+            if ($xml) {
+                $res.Columns++
+                Add-QMSFixLog 'LinkColumn' $SiteUrl $ListTitle '' $internal 'plain text' 'rich text' $wouldStatus ''
+                if (-not $Preview) {
+                    Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/fields(guid'$($f.Id)')" -Method POST `
+                        -Body ([ordered]@{ '__metadata' = @{ type = 'SP.Field' }; SchemaXml = $xml }) `
+                        -ExtraHeaders @{ 'X-HTTP-Method' = 'MERGE'; 'IF-MATCH' = '*' } | Out-Null
+                }
+            }
+            $rn = Get-RestName $internal
+            foreach ($item in (Get-SPAllItems -SiteUrl $SiteUrl -ListId $ListId -Select "Id,$rn")) {
+                $pr = $item.PSObject.Properties[$rn]
+                if (-not $pr -or $null -eq $pr.Value) { continue }
+                $old = [string]$pr.Value
+                if ([string]::IsNullOrWhiteSpace($old) -or (Test-LooksLikeHtml $old)) { continue }
+                $new = ConvertTo-LinkHtml $old
+                $itemId = [string]$item.Id
+                if ($Preview) { $res.Values++; Add-QMSFixLog 'LinkValue' $SiteUrl $ListTitle $itemId $internal $old $new 'WouldConvert' ''; continue }
+                try {
+                    $body = [ordered]@{ '__metadata' = @{ type = $entityType } }
+                    $body[$rn] = $new
+                    Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/items($itemId)" -Method POST -Body $body `
+                        -ExtraHeaders @{ 'X-HTTP-Method' = 'MERGE'; 'IF-MATCH' = '*' } | Out-Null
+                    $res.Values++
+                    Add-QMSFixLog 'LinkValue' $SiteUrl $ListTitle $itemId $internal $old $new 'Converted' ''
+                } catch {
+                    $res.Failed++
+                    Add-QMSFixLog 'LinkValue' $SiteUrl $ListTitle $itemId $internal $old $new 'Failed' "$_"
+                    Write-Warning "     Links: '$ListTitle' item $itemId ($internal) failed: $_"
+                }
+            }
+        }
+        elseif ($type -eq 'URL') {
+            # -- Hyperlink column: rich text copy alongside, old column kept -----
+            $newName     = "$internal$($script:RichSuffix)"
+            $display     = [string]$f.Title
+            $baseDisplay = $display -replace ' \(old\)$', ''
+            $hasCopy     = $byName.Contains($newName)
+
+            if (-not $hasCopy) {
+                $res.Columns++
+                Add-QMSFixLog 'LinkColumn' $SiteUrl $ListTitle '' $internal "Hyperlink '$display'" "rich text copy $newName; old column renamed '$baseDisplay (old)'" $wouldStatus ''
+                if (-not $Preview) {
+                    if ($display -notmatch ' \(old\)$') {
+                        Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/fields(guid'$($f.Id)')" -Method POST `
+                            -Body ([ordered]@{ '__metadata' = @{ type = 'SP.Field' }; Title = "$baseDisplay (old)" }) `
+                            -ExtraHeaders @{ 'X-HTTP-Method' = 'MERGE'; 'IF-MATCH' = '*' } | Out-Null
+                    }
+                    Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/fields/createfieldasxml" -Method POST -Body @{
+                        parameters = [ordered]@{
+                            '__metadata' = @{ type = 'SP.XmlSchemaFieldCreationInformation' }
+                            SchemaXml    = (New-RichNoteFieldXml -Name $newName -DisplayName $baseDisplay -Description 'Links to existing documents or standards')
+                            Options      = $AddFieldInternalNameHint
+                        }
+                    } | Out-Null
+                    foreach ($m in 'setshowinnewform(false)', 'setshowineditform(false)') {
+                        try { Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/fields(guid'$($f.Id)')/$m" -Method POST | Out-Null }
+                        catch { Write-Warning "     Links: could not hide '$display' from the forms: $_" }
+                    }
+                    $hasCopy = $true
+                }
+            }
+
+            # Copy each link into the rich text column (only where the copy is still empty).
+            $rn     = Get-RestName $internal
+            $rnNew  = Get-RestName $newName
+            $select = if ($hasCopy) { "Id,$rn,$rnNew" } else { "Id,$rn" }
+            foreach ($item in (Get-SPAllItems -SiteUrl $SiteUrl -ListId $ListId -Select $select)) {
+                $pr = $item.PSObject.Properties[$rn]
+                if (-not $pr -or $null -eq $pr.Value -or -not $pr.Value.PSObject.Properties['Url'] -or -not $pr.Value.Url) { continue }
+                if ($hasCopy) {
+                    $cur = $item.PSObject.Properties[$rnNew]
+                    if ($cur -and -not [string]::IsNullOrWhiteSpace([string]$cur.Value)) { continue }
+                }
+                $old    = "$($pr.Value.Url), $($pr.Value.Description)"
+                $new    = ConvertTo-UrlHtml ([string]$pr.Value.Url) ([string]$pr.Value.Description)
+                $itemId = [string]$item.Id
+                if ($Preview) { $res.Values++; Add-QMSFixLog 'LinkValue' $SiteUrl $ListTitle $itemId $newName $old $new 'WouldCopy' ''; continue }
+                try {
+                    $body = [ordered]@{ '__metadata' = @{ type = $entityType } }
+                    $body[$rnNew] = $new
+                    Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/items($itemId)" -Method POST -Body $body `
+                        -ExtraHeaders @{ 'X-HTTP-Method' = 'MERGE'; 'IF-MATCH' = '*' } | Out-Null
+                    $res.Values++
+                    Add-QMSFixLog 'LinkValue' $SiteUrl $ListTitle $itemId $newName $old $new 'Copied' ''
+                } catch {
+                    $res.Failed++
+                    Add-QMSFixLog 'LinkValue' $SiteUrl $ListTitle $itemId $newName $old $new 'Failed' "$_"
+                    Write-Warning "     Links: '$ListTitle' item $itemId ($newName) failed: $_"
+                }
+            }
+
+            # Default view: the rich text copy takes the old column's place.
+            if (-not $Preview -and $hasCopy) {
+                try {
+                    $view   = Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/DefaultView?`$select=Id"
+                    $vPath  = "$listPath/views(guid'$($view.Id)')/ViewFields"
+                    $vf     = Invoke-SPRest -SiteUrl $SiteUrl -Path $vPath
+                    $names  = @($(if ($vf.Items.PSObject.Properties['results']) { $vf.Items.results } else { $vf.Items }) | ForEach-Object { [string]$_ })
+                    $oldIdx = [array]::IndexOf($names, $internal)
+                    if ($newName -notin $names) {
+                        Invoke-SPRest -SiteUrl $SiteUrl -Path ("$vPath/addviewfield('{0}')" -f $newName) -Method POST | Out-Null
+                        if ($oldIdx -ge 0) {
+                            try { Invoke-SPRest -SiteUrl $SiteUrl -Path "$vPath/moveviewfieldto" -Method POST -Body @{ field = $newName; index = $oldIdx } | Out-Null } catch {}
+                        }
+                    }
+                    if ($oldIdx -ge 0) {
+                        Invoke-SPRest -SiteUrl $SiteUrl -Path ("$vPath/removeviewfield('{0}')" -f $internal) -Method POST | Out-Null
+                    }
+                } catch { Write-Warning "     Links: could not update the default view of '$ListTitle': $_" }
+            }
+        }
+    }
+    return $res
+}
+
 # == Target sites ==============================================================
 
 # -TargetSiteUrls plus -CsvPath rows, de-duplicated; asks for one URL when neither is given.
@@ -2894,7 +3134,7 @@ if (-not $FixOnly -and -not $ImportPath -and -not $SourceSiteUrl -and -not $Opti
     Write-Host "  1  Standard  - $($script:OptionLabels['Standard'])"
     Write-Host "  2  BA        - $($script:OptionLabels['BA'])"
     Write-Host "  3  FP        - $($script:OptionLabels['FP'])"
-    Write-Host "  4  Fix existing lists only (Check no, N/A choice, Reference Links - no deployment)"
+    Write-Host "  4  Fix existing lists only (Check no, N/A choice, links - no deployment)"
     $chosen = $false
     while (-not $chosen) {
         try {
@@ -2915,7 +3155,7 @@ if (-not $FixOnly -and -not $ImportPath -and -not $SourceSiteUrl -and -not $Opti
 # == Mode: fix existing lists only =============================================
 
 if ($FixOnly) {
-    if ($SkipCheckNoFix -and $SkipNAChoiceFix -and $SkipReferenceLinks) { throw "-FixOnly with -SkipCheckNoFix, -SkipNAChoiceFix and -SkipReferenceLinks leaves nothing to do." }
+    if ($SkipCheckNoFix -and $SkipNAChoiceFix -and $SkipReferenceLinks -and $SkipLinkConversion) { throw "-FixOnly with every -Skip* switch leaves nothing to do." }
     $sites = @(Get-QMSTargetSites)
     if ($sites.Count -eq 0) { Write-Host "`nNo target sites - nothing to do.`n" -ForegroundColor Cyan; return }
 
@@ -2924,9 +3164,10 @@ if ($FixOnly) {
     if (-not $SkipCheckNoFix)  { Write-Host "  Check no : $CheckNoColumn (1-2-3 -> 01.02.03); default view sorted, $ViewRowLimit rows per page" }
     if (-not $SkipNAChoiceFix) { Write-Host "  N/A      : add '$ResetChoice' to choice columns that only offer N/A" }
     if (-not $SkipReferenceLinks) { Write-Host "  Links    : add '$ReferenceLinksColumn' to custom lists titled like '$QmsListPattern'" }
+    if (-not $SkipLinkConversion) { Write-Host "  Links    : make $($LinkColumns -join ', ') rich text with clickable links (same lists)" }
     if ($DryRun) { Write-Host "`n*** DRY RUN - nothing will be written to any target ***" -ForegroundColor Magenta }
 
-    $totals = [ordered]@{ Sites = 0; SitesFailed = 0; ListsChecked = 0; ValuesFixed = 0; ValuesFailed = 0; ViewsUpdated = 0; NAColumnsFixed = 0; LinkColumnsAdded = 0; ListErrors = 0 }
+    $totals = [ordered]@{ Sites = 0; SitesFailed = 0; ListsChecked = 0; ValuesFixed = 0; ValuesFailed = 0; ViewsUpdated = 0; NAColumnsFixed = 0; LinkColumnsAdded = 0; LinkColumnsConverted = 0; LinkValuesConverted = 0; ListErrors = 0 }
     foreach ($siteUrl in $sites) {
         $totals.Sites++
         Write-Host "`n  -> $siteUrl" -ForegroundColor Yellow
@@ -2985,6 +3226,21 @@ if ($FixOnly) {
                         Write-Warning "     '$($l.Title)' Reference Links failed: $_"
                     }
                 }
+                if (-not $SkipLinkConversion -and [int]$l.BaseTemplate -eq 100 -and [string]$l.Title -match $QmsListPattern) {
+                    try {
+                        $lc = Invoke-QMSLinkColumnsFix -SiteUrl $siteUrl -ListId ([string]$l.Id) -ListTitle ([string]$l.Title) -Preview:$DryRun
+                        if ($lc.Columns -or $lc.Values -or $lc.Failed) {
+                            $totals.LinkColumnsConverted += $lc.Columns
+                            $totals.LinkValuesConverted  += $lc.Values
+                            $totals.ValuesFailed         += $lc.Failed
+                            if ($lc.Failed) { $color = 'Yellow' }
+                            $parts += "link columns: ${verb}convert $($lc.Columns) column(s), $($lc.Values) value(s)"
+                        }
+                    } catch {
+                        $totals.ListErrors++; $color = 'Yellow'
+                        Write-Warning "     '$($l.Title)' link columns failed: $_"
+                    }
+                }
                 if ($parts.Count) {
                     $found++
                     $totals.ListsChecked++
@@ -3001,7 +3257,7 @@ if ($FixOnly) {
 
     Write-Host "`n================== SUMMARY ==================" -ForegroundColor Cyan
     if ($DryRun) { Write-Host "  (DRY RUN - nothing was written)" -ForegroundColor Magenta }
-    foreach ($kv in $totals.GetEnumerator()) { Write-Host ("  {0,-15}: {1}" -f $kv.Key, $kv.Value) }
+    foreach ($kv in $totals.GetEnumerator()) { Write-Host ("  {0,-21}: {1}" -f $kv.Key, $kv.Value) }
     Write-Host ""
     Write-QMSFixLog
     return
@@ -3257,6 +3513,49 @@ if (-not $SkipReferenceLinks) {
     Write-Host "  Links    : '$ReferenceLinksColumn' column added to $rlLists list(s) before upload" -ForegroundColor Gray
 }
 
+# Link columns are created as rich text; their values become clickable links.
+if (-not $SkipLinkConversion) {
+    $lcCols = 0; $lcVals = 0
+    foreach ($ln in @($payload['ListOrder'])) {
+        $s = $payload['Lists'][[string]$ln]
+        if (-not $s) { continue }
+        $convert = @{}
+        foreach ($f in @($s['FieldXml'])) {
+            if (-not $f) { continue }
+            try { $el = ([xml][string]$f['Xml']).DocumentElement } catch { continue }
+            $name = [string]$f['Name']
+            if (-not (Test-QMSLinkColumn -InternalName $name -DisplayName $el.GetAttribute('DisplayName'))) { continue }
+            switch ($el.GetAttribute('Type')) {
+                'Note' {
+                    $xml = Set-RichTextFieldXml ([string]$f['Xml'])
+                    if ($xml) { $f['Xml'] = $xml; $lcCols++ }
+                    $convert[$name] = 'Note'
+                }
+                'URL' {
+                    $f['Xml'] = New-RichNoteFieldXml -Name $name -DisplayName $el.GetAttribute('DisplayName') -Description $el.GetAttribute('Description')
+                    $convert[$name] = 'URL'
+                    $lcCols++
+                }
+            }
+        }
+        if ($convert.Count -eq 0) { continue }
+        foreach ($records in @($s['Items'])) {
+            foreach ($r in @($records)) {
+                if ($null -eq $r -or -not $convert.Contains([string]$r['Name'])) { continue }
+                if ([string]$r['Kind'] -eq 'url') {
+                    $r['Value'] = ConvertTo-UrlHtml ([string]$r['Value']) ([string]$r['Desc'])
+                    $r['Kind']  = 'plain'
+                    $lcVals++
+                } elseif ([string]$r['Kind'] -eq 'plain' -and $r['Value'] -is [string] -and -not (Test-LooksLikeHtml $r['Value'])) {
+                    $r['Value'] = ConvertTo-LinkHtml $r['Value']
+                    $lcVals++
+                }
+            }
+        }
+    }
+    Write-Host "  Links    : $lcCols link column(s) set to rich text, $lcVals value(s) made clickable before upload" -ForegroundColor Gray
+}
+
 # == Targets ===================================================================
 
 $TargetSiteUrls = @(Get-QMSTargetSites)
@@ -3439,6 +3738,22 @@ foreach ($rawTarget in $TargetSiteUrls) {
                 }
             }
 
+            # -- Link columns: rich text with clickable links, existing data kept --
+            if ($listId -and -not $created -and -not $SkipLinkConversion) {
+                try {
+                    $lc = Invoke-QMSLinkColumnsFix -SiteUrl $targetUrl -ListId $listId -ListTitle $listName -Preview:$DryRun
+                    if ($lc.Columns -or $lc.Values -or $lc.Failed) {
+                        $verb  = if ($DryRun) { 'would convert' } else { 'converted' }
+                        $color = if ($lc.Failed) { 'Yellow' } else { 'Green' }
+                        Write-Host "     Links  OK : '$listName' - $verb $($lc.Columns) link column(s), $($lc.Values) value(s)" -ForegroundColor $color
+                        if ($lc.Failed) { $result.Errors.Add("Link columns '$listName': $($lc.Failed) value(s) could not be converted") }
+                    }
+                } catch {
+                    $result.Errors.Add("Link columns '$listName': $_")
+                    Write-Warning "     Links  FAIL: '$listName': $_"
+                }
+            }
+
             # -- Copy items ---------------------------------------------------
             if (-not $DryRun -and -not $AllowNonEmptyTarget -and $listId -and -not $created) {
                 $fresh = Invoke-SPRest -SiteUrl $targetUrl -Path "$listPath`?`$select=ItemCount"
@@ -3471,8 +3786,25 @@ foreach ($rawTarget in $TargetSiteUrls) {
                 }
             }
 
+            $linkRemap = @{}
+            if (-not $SkipLinkConversion) {
+                foreach ($k in @($fieldTypes.Keys)) {
+                    if ($fieldTypes[$k] -eq 'URL' -and $fieldTypes.Contains("$k$($script:RichSuffix)")) { $linkRemap[$k] = "$k$($script:RichSuffix)" }
+                }
+            }
+
             $copied = 0; $failed = 0; $shown = $false
             foreach ($records in $items) {
+                if ($linkRemap.Count) {
+                    $records = @(foreach ($rec in @($records)) {
+                        if ($rec -and $linkRemap.Contains([string]$rec['Name'])) {
+                            $copy = [ordered]@{}
+                            foreach ($kk in @($rec.Keys)) { $copy[$kk] = $rec[$kk] }
+                            $copy['Name'] = $linkRemap[[string]$rec['Name']]
+                            $copy
+                        } else { $rec }
+                    })
+                }
                 try {
                     $ur   = [ref]$unresolved
                     $mf   = [ref]$missing
