@@ -2746,7 +2746,7 @@ function Invoke-QMSCheckNoFix {
     $res = [PSCustomObject]@{ Matched = $false; Changed = 0; Failed = 0; ViewUpdated = $false; DupViews = 0; DupRemoved = 0 }
     $listPath = "_api/web/lists(guid'$ListId')"
 
-    $field = Get-SPFields -SiteUrl $SiteUrl -ListId $ListId |
+    $field = (Get-SPFields -SiteUrl $SiteUrl -ListId $ListId) |
         Where-Object { -not $_.ReadOnlyField -and (Test-QMSCheckNoField -InternalName ([string]$_.InternalName) -DisplayName ([string]$_.Title)) } |
         Select-Object -First 1
     if (-not $field) { return $res }
@@ -2854,9 +2854,34 @@ function Test-ReferenceLinksField {
 function Invoke-QMSReferenceLinksFix {
     param([string]$SiteUrl, [string]$ListId, [string]$ListTitle, [switch]$Preview)
     $listPath = "_api/web/lists(guid'$ListId')"
-    $field = Get-SPFields -SiteUrl $SiteUrl -ListId $ListId |
-        Where-Object { Test-ReferenceLinksField -InternalName ([string]$_.InternalName) -DisplayName ([string]$_.Title) } |
-        Select-Object -First 1
+    $baseName = Get-ReferenceLinksInternalName
+    # Exact internal name first, then ReferenceLinks0, ReferenceLinks1, ... (extra copies).
+    $matches_ = @((Get-SPFields -SiteUrl $SiteUrl -ListId $ListId) |
+        Where-Object { $_ -and -not $_.ReadOnlyField -and (Test-ReferenceLinksField -InternalName ([string]$_.InternalName) -DisplayName ([string]$_.Title)) } |
+        Sort-Object @{ Expression = { if ([string]$_.InternalName -eq $baseName) { 0 } else { 1 } } }, @{ Expression = { [string]$_.InternalName } })
+    $field = if ($matches_.Count) { $matches_[0] } else { $null }
+
+    # Earlier runs could add the column more than once. Delete extra copies that hold no data;
+    # keep (and report) any copy someone has already typed into.
+    foreach ($extra in @($matches_ | Select-Object -Skip 1)) {
+        $xName = [string]$extra.InternalName
+        $xRest = Get-RestName $xName
+        $used  = @((Get-SPAllItems -SiteUrl $SiteUrl -ListId $ListId -Select "Id,$xRest") |
+                   Where-Object { $pv = $_.PSObject.Properties[$xRest]; $pv -and -not [string]::IsNullOrWhiteSpace([string]$pv.Value) }).Count
+        if ($used) {
+            Add-QMSFixLog 'ReferenceLinks' $SiteUrl $ListTitle '' $xName "duplicate of $([string]$field.InternalName)" 'kept' 'DuplicateKept' "$used item(s) have data in it"
+            Write-Warning "     Links: '$ListTitle' has an extra '$ReferenceLinksColumn' column ($xName) with data in $used item(s) - kept, please merge by hand"
+            continue
+        }
+        if ($Preview) {
+            Add-QMSFixLog 'ReferenceLinks' $SiteUrl $ListTitle '' $xName "duplicate of $([string]$field.InternalName), empty" 'deleted' 'WouldDeleteDuplicate' ''
+            continue
+        }
+        Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/fields(guid'$($extra.Id)')" -Method POST `
+            -ExtraHeaders @{ 'X-HTTP-Method' = 'DELETE'; 'IF-MATCH' = '*' } | Out-Null
+        Add-QMSFixLog 'ReferenceLinks' $SiteUrl $ListTitle '' $xName "duplicate of $([string]$field.InternalName), empty" 'deleted' 'DuplicateDeleted' ''
+        Write-Host "     Links: '$ListTitle' - removed empty duplicate column $xName" -ForegroundColor Green
+    }
 
     $status = ''
     if (-not $field) {
@@ -2877,7 +2902,7 @@ function Invoke-QMSReferenceLinksFix {
             Add-QMSFixLog 'ReferenceLinks' $SiteUrl $ListTitle '' (Get-ReferenceLinksInternalName) '' $ReferenceLinksColumn 'Failed' "$_"
             throw "Could not add column '$ReferenceLinksColumn': $_"
         }
-        $field = Get-SPFields -SiteUrl $SiteUrl -ListId $ListId |
+        $field = (Get-SPFields -SiteUrl $SiteUrl -ListId $ListId) |
             Where-Object { Test-ReferenceLinksField -InternalName ([string]$_.InternalName) -DisplayName ([string]$_.Title) } |
             Select-Object -First 1
         if (-not $field) { throw "Column '$ReferenceLinksColumn' was created but cannot be found." }
@@ -2987,7 +3012,7 @@ function Invoke-QMSLinkColumnsFix {
 
     $res      = [PSCustomObject]@{ Columns = 0; Values = 0; Failed = 0 }
     $listPath = "_api/web/lists(guid'$ListId')"
-    $fields   = @(Get-SPFields -SiteUrl $SiteUrl -ListId $ListId)
+    $fields   = @((Get-SPFields -SiteUrl $SiteUrl -ListId $ListId) | Where-Object { $_ })
     $byName   = @{}
     foreach ($f in $fields) { $byName[[string]$f.InternalName] = $f }
     $entityType = $null
