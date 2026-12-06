@@ -26,6 +26,9 @@
       normalised too (including lists whose items are skipped because they are not empty).
     - The default view is sorted by Check no ascending, shows $ViewRowLimit rows per page with
       paging on, and gets the Check no column if it is missing.
+    - Every public view of a list with Check no is cleaned of duplicate columns (e.g.
+      Check no shown 3 times after repeated runs of the old script): the first
+      occurrence of each column is kept, in the same order.
     N/A choice handling:
     - Every Choice column whose only way out is "N/A" (e.g. "Not Applicable") gets an extra
       choice, -ResetChoice ("Applicable" by default), so a user who picked N/A by mistake can
@@ -2702,12 +2705,45 @@ function Invoke-QMSNAChoiceFix {
     return $changed
 }
 
+# Removes duplicate columns from every public view of one list (first occurrence kept,
+# order unchanged). Returns @{ Views = n; Removed = n }. -Preview reports without writing.
+function Repair-QMSViewFields {
+    param([string]$SiteUrl, [string]$ListId, [string]$ListTitle, [switch]$Preview)
+    $res      = [PSCustomObject]@{ Views = 0; Removed = 0 }
+    $listPath = "_api/web/lists(guid'$ListId')"
+    $views    = @((Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/views?`$select=Id,Title,Hidden,PersonalView").results |
+                  Where-Object { $_ -and -not $_.Hidden -and -not $_.PersonalView })
+    foreach ($v in $views) {
+        $vPath = "$listPath/views(guid'$($v.Id)')/ViewFields"
+        $vf    = Invoke-SPRest -SiteUrl $SiteUrl -Path $vPath
+        $names = @($(if ($vf.Items.PSObject.Properties['results']) { $vf.Items.results } else { $vf.Items }) |
+                   Where-Object { $_ } | ForEach-Object { [string]$_ })
+        $seen  = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $keep  = @($names | Where-Object { $seen.Add($_) })
+        if ($keep.Count -eq $names.Count) { continue }
+
+        $dups = @($names | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
+        $res.Views++
+        $res.Removed += $names.Count - $keep.Count
+        $status = if ($Preview) { 'WouldRemoveDuplicates' } else { 'DuplicatesRemoved' }
+        Add-QMSFixLog 'ViewColumns' $SiteUrl $ListTitle '' "view '$($v.Title)'" ($names -join ', ') ($keep -join ', ') $status $dups
+        if ($Preview) { continue }
+
+        # Rebuild the view's columns in their original order, each once.
+        Invoke-SPRest -SiteUrl $SiteUrl -Path "$vPath/removeallviewfields" -Method POST | Out-Null
+        foreach ($n in $keep) {
+            Invoke-SPRest -SiteUrl $SiteUrl -Path ("$vPath/addviewfield('{0}')" -f $n.Replace("'", "''")) -Method POST | Out-Null
+        }
+    }
+    return $res
+}
+
 # Normalises existing Check no values on one list and fixes its default view
 # (sort by Check no, $ViewRowLimit rows, paging, Check no column shown).
 function Invoke-QMSCheckNoFix {
     param([string]$SiteUrl, [string]$ListId, [string]$ListTitle, [switch]$Preview)
 
-    $res = [PSCustomObject]@{ Matched = $false; Changed = 0; Failed = 0; ViewUpdated = $false }
+    $res = [PSCustomObject]@{ Matched = $false; Changed = 0; Failed = 0; ViewUpdated = $false; DupViews = 0; DupRemoved = 0 }
     $listPath = "_api/web/lists(guid'$ListId')"
 
     $field = Get-SPFields -SiteUrl $SiteUrl -ListId $ListId |
@@ -2749,6 +2785,11 @@ function Invoke-QMSCheckNoFix {
             Write-Warning "     CheckNo: '$ListTitle' item $itemId ($old -> $new) failed: $_"
         }
     }
+
+    # -- Duplicate columns in views (Check no shown several times) ------------
+    $dup = Repair-QMSViewFields -SiteUrl $SiteUrl -ListId $ListId -ListTitle $ListTitle -Preview:$Preview
+    $res.DupViews   = $dup.Views
+    $res.DupRemoved = $dup.Removed
 
     # -- Default view ---------------------------------------------------------
     $view   = Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/DefaultView?`$select=Id,ViewQuery,RowLimit,Paged"
@@ -2965,17 +3006,40 @@ function Invoke-QMSLinkColumnsFix {
 
         if ($type -eq 'Note') {
             # -- Plain text column: switch to rich text, then rewrite values -------
+            $fieldPath = "$listPath/fields(guid'$($f.Id)')"
             $xml = Set-RichTextFieldXml ([string]$f.SchemaXml)
             if ($xml) {
                 $res.Columns++
                 Add-QMSFixLog 'LinkColumn' $SiteUrl $ListTitle '' $internal 'plain text' 'rich text' $wouldStatus ''
                 if (-not $Preview) {
-                    Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/fields(guid'$($f.Id)')" -Method POST `
-                        -Body ([ordered]@{ '__metadata' = @{ type = 'SP.Field' }; SchemaXml = $xml }) `
-                        -ExtraHeaders @{ 'X-HTTP-Method' = 'MERGE'; 'IF-MATCH' = '*' } | Out-Null
+                    try {
+                        Invoke-SPRest -SiteUrl $SiteUrl -Path "$fieldPath" -Method POST `
+                            -Body ([ordered]@{ '__metadata' = @{ type = 'SP.Field' }; SchemaXml = $xml }) `
+                            -ExtraHeaders @{ 'X-HTTP-Method' = 'MERGE'; 'IF-MATCH' = '*' } | Out-Null
+                    } catch { Write-Warning "     Links: '$ListTitle' column '$($f.Title)' - schema update refused ($_), trying the rich text setting" }
                 }
             }
+
+            # Some farms accept the schema update without applying it. Check the column really
+            # is rich text before rewriting any value - HTML in a plain text column would show
+            # as raw <div><a ...> tags.
+            if (-not $Preview) {
+                $isRich = [bool](Invoke-SPRest -SiteUrl $SiteUrl -Path "$fieldPath`?`$select=RichText").RichText
+                if (-not $isRich) {
+                    Invoke-SPRest -SiteUrl $SiteUrl -Path "$fieldPath" -Method POST `
+                        -Body ([ordered]@{ '__metadata' = @{ type = 'SP.FieldMultiLineText' }; RichText = $true }) `
+                        -ExtraHeaders @{ 'X-HTTP-Method' = 'MERGE'; 'IF-MATCH' = '*' } | Out-Null
+                    $isRich = [bool](Invoke-SPRest -SiteUrl $SiteUrl -Path "$fieldPath`?`$select=RichText").RichText
+                }
+                if (-not $isRich) {
+                    Add-QMSFixLog 'LinkColumn' $SiteUrl $ListTitle '' $internal 'plain text' 'rich text' 'Failed' 'SharePoint did not switch the column to rich text'
+                    throw "SharePoint did not switch column '$($f.Title)' to rich text - its values were left unchanged."
+                }
+                if ($xml) { Write-Host "     Links: '$ListTitle' column '$($f.Title)' is now rich text" -ForegroundColor Green }
+            }
+
             $rn = Get-RestName $internal
+            $columnValues = 0
             foreach ($item in (Get-SPAllItems -SiteUrl $SiteUrl -ListId $ListId -Select "Id,$rn")) {
                 $pr = $item.PSObject.Properties[$rn]
                 if (-not $pr -or $null -eq $pr.Value) { continue }
@@ -2990,6 +3054,7 @@ function Invoke-QMSLinkColumnsFix {
                     Invoke-SPRest -SiteUrl $SiteUrl -Path "$listPath/items($itemId)" -Method POST -Body $body `
                         -ExtraHeaders @{ 'X-HTTP-Method' = 'MERGE'; 'IF-MATCH' = '*' } | Out-Null
                     $res.Values++
+                    $columnValues++
                     Add-QMSFixLog 'LinkValue' $SiteUrl $ListTitle $itemId $internal $old $new 'Converted' ''
                 } catch {
                     $res.Failed++
@@ -2997,6 +3062,7 @@ function Invoke-QMSLinkColumnsFix {
                     Write-Warning "     Links: '$ListTitle' item $itemId ($internal) failed: $_"
                 }
             }
+            if ($columnValues) { Write-Host "     Links: '$ListTitle' column '$($f.Title)' - $columnValues value(s) made clickable" -ForegroundColor Green }
         }
         elseif ($type -eq 'URL') {
             # -- Hyperlink column: rich text copy alongside, old column kept -----
@@ -3167,7 +3233,7 @@ if ($FixOnly) {
     if (-not $SkipLinkConversion) { Write-Host "  Links    : make $($LinkColumns -join ', ') rich text with clickable links (same lists)" }
     if ($DryRun) { Write-Host "`n*** DRY RUN - nothing will be written to any target ***" -ForegroundColor Magenta }
 
-    $totals = [ordered]@{ Sites = 0; SitesFailed = 0; ListsChecked = 0; ValuesFixed = 0; ValuesFailed = 0; ViewsUpdated = 0; NAColumnsFixed = 0; LinkColumnsAdded = 0; LinkColumnsConverted = 0; LinkValuesConverted = 0; ListErrors = 0 }
+    $totals = [ordered]@{ Sites = 0; SitesFailed = 0; ListsChecked = 0; ValuesFixed = 0; ValuesFailed = 0; ViewsUpdated = 0; NAColumnsFixed = 0; LinkColumnsAdded = 0; LinkColumnsConverted = 0; LinkValuesConverted = 0; DuplicateColumnsRemoved = 0; ListErrors = 0 }
     foreach ($siteUrl in $sites) {
         $totals.Sites++
         Write-Host "`n  -> $siteUrl" -ForegroundColor Yellow
@@ -3196,6 +3262,8 @@ if ($FixOnly) {
                             if ($fix.ViewUpdated) { $totals.ViewsUpdated++ }
                             if ($fix.Failed) { $color = 'Yellow' }
                             $vtext  = if ($fix.ViewUpdated) { "${verb}update view" } else { 'view OK' }
+                            if ($fix.DupViews) { $vtext += ", ${verb}remove $($fix.DupRemoved) duplicate column(s) in $($fix.DupViews) view(s)" }
+                            $totals.DuplicateColumnsRemoved += $fix.DupRemoved
                             $parts += "Check no: ${verb}fix $($fix.Changed), $vtext"
                         }
                     } catch {
@@ -3257,7 +3325,7 @@ if ($FixOnly) {
 
     Write-Host "`n================== SUMMARY ==================" -ForegroundColor Cyan
     if ($DryRun) { Write-Host "  (DRY RUN - nothing was written)" -ForegroundColor Magenta }
-    foreach ($kv in $totals.GetEnumerator()) { Write-Host ("  {0,-21}: {1}" -f $kv.Key, $kv.Value) }
+    foreach ($kv in $totals.GetEnumerator()) { Write-Host ("  {0,-24}: {1}" -f $kv.Key, $kv.Value) }
     Write-Host ""
     Write-QMSFixLog
     return
@@ -3452,6 +3520,14 @@ if ($ImportPath) {
             Write-Warning "  Could not write snapshot to '$ExportPath': $_"
         }
     }
+}
+
+# A view column listed twice in the dataset would be shown twice; keep the first of each.
+foreach ($ln in @($payload['ListOrder'])) {
+    $s = $payload['Lists'][[string]$ln]
+    if (-not $s -or -not $s['ViewFields']) { continue }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $s['ViewFields'] = [object[]]@(@($s['ViewFields']) | Where-Object { $_ } | ForEach-Object { [string]$_ } | Where-Object { $seen.Add($_) })
 }
 
 # Normalise Check no in the dataset so items are created with the right values.
@@ -3696,6 +3772,10 @@ foreach ($rawTarget in $TargetSiteUrls) {
                     if ($fix.Matched) {
                         $verb  = if ($DryRun) { 'would fix' } else { 'fixed' }
                         $vtext = if ($fix.ViewUpdated) { if ($DryRun) { 'view would be updated' } else { 'view updated' } } else { 'view already OK' }
+                        if ($fix.DupViews) {
+                            $dverb  = if ($DryRun) { 'would remove' } else { 'removed' }
+                            $vtext += ", $dverb $($fix.DupRemoved) duplicate column(s) in $($fix.DupViews) view(s)"
+                        }
                         $color = if ($fix.Failed) { 'Yellow' } else { 'Green' }
                         Write-Host "     CheckNo OK: '$listName' - $verb $($fix.Changed) value(s), $vtext" -ForegroundColor $color
                         if ($fix.Failed) { $result.Errors.Add("Check no '$listName': $($fix.Failed) item(s) could not be updated") }

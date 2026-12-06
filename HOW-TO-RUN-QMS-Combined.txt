@@ -37,6 +37,7 @@ STEP 3 - TEST ON ALL EXISTING PROJECTS (writes nothing)
 
 The output shows, for each list, what would change:
   - Check no values to fix (1-2-3 -> 01.02.03) and default view sorting
+  - duplicate columns removed from views (e.g. Check no shown 3 times -> once)
   - the "Applicable" choice added next to "N/A"
   - the "Reference Links" column added
   - link columns (FileLinks, Links, More Links, Links to Shared Folder)
