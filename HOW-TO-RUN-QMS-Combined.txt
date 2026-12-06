@@ -1,0 +1,82 @@
+HOW TO RUN 1.0-QMS-Combined-OnPrem.ps1
+=======================================
+
+WHAT YOU NEED ON THE OTHER COMPUTER
+-----------------------------------
+- These two files, in the same folder:
+    1.0-QMS-Combined-OnPrem.ps1
+    ProjectSites.csv           (the 30 sites that already have QMS lists)
+- Windows PowerShell 5.1 or PowerShell 7.
+- Access to https://epmp2m.coc.ca, signed in to Windows with an account that
+  can edit lists on the project sites.
+
+
+STEP 1 - OPEN POWERSHELL AND GO TO THE FOLDER
+---------------------------------------------
+Allow scripts for this PowerShell window only:
+
+    Set-ExecutionPolicy -Scope Process Bypass
+
+Go to the folder where you copied the files (change the path to yours):
+
+    cd "C:\QMS"
+
+If Windows blocks the copied file, unblock it once:
+
+    Unblock-File .\1.0-QMS-Combined-OnPrem.ps1
+
+
+STEP 2 - TEST ON ONE EXISTING PROJECT (writes nothing)
+------------------------------------------------------
+    .\1.0-QMS-Combined-OnPrem.ps1 -FixOnly -TargetSiteUrls "https://epmp2m.coc.ca/PWA/FM-PLAN-Animal%20Services%20Growth" -DryRun
+
+
+STEP 3 - TEST ON ALL EXISTING PROJECTS (writes nothing)
+-------------------------------------------------------
+    .\1.0-QMS-Combined-OnPrem.ps1 -FixOnly -CsvPath .\ProjectSites.csv -DryRun
+
+The output shows, for each list, what would change:
+  - Check no values to fix (1-2-3 -> 01.02.03) and default view sorting
+  - the "Applicable" choice added next to "N/A"
+  - the "Reference Links" column added
+  - link columns (FileLinks, Links, More Links, Links to Shared Folder)
+    converted to clickable links
+
+A file QMS-Fix-Changes-<date-time>.csv is saved in the same folder with every
+old and new value. Review it before applying.
+
+
+STEP 4 - APPLY THE CHANGES (remove -DryRun)
+-------------------------------------------
+One site first, then check it in the browser:
+
+    .\1.0-QMS-Combined-OnPrem.ps1 -FixOnly -TargetSiteUrls "https://epmp2m.coc.ca/PWA/FM-PLAN-Animal%20Services%20Growth"
+
+Then all sites:
+
+    .\1.0-QMS-Combined-OnPrem.ps1 -FixOnly -CsvPath .\ProjectSites.csv
+
+
+OPTIONAL
+--------
+Run as a different account (add to any command above):
+
+    -Credential (Get-Credential)
+
+Deploy QMS lists to a NEW project (asks Standard, BA or FP):
+
+    .\1.0-QMS-Combined-OnPrem.ps1 -TargetSiteUrls "https://epmp2m.coc.ca/PWA/<project>" -DryRun
+
+Full help:
+
+    Get-Help .\1.0-QMS-Combined-OnPrem.ps1 -Full
+
+
+NOTES
+-----
+- Use -FixOnly for existing projects. Do NOT use -Option Standard/BA/FP on them:
+  the three options use different list names, so a site with another set
+  would get a second set of lists.
+- Running the fix again is safe: anything already fixed is skipped.
+- Old link values are kept: the Hyperlink column "File Link" is renamed
+  "File Link (old)" and hidden from the forms, not deleted.
