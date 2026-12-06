@@ -57,6 +57,12 @@
       forms but NOT deleted, so the original data stays.
     - Every old value is written to the change log before it is replaced.
 
+    Left menu:
+    - As the last step on each site, the "Recent" heading SharePoint adds to the Quick
+      Launch when lists are created is removed, together with the links under it. Only the
+      menu links go; the lists stay (and the QMS lists keep their own heading).
+      -KeepRecentNav skips this.
+
     Every change is written to QMS-Fix-Changes-<timestamp>.csv in -LogDirectory.
 
     Runs in Windows PowerShell 5.1 and PowerShell 7. Signs in as the current Windows user,
@@ -137,6 +143,10 @@ param(
     [string[]] $LinkColumns       = @('FileLinks', 'Links', 'More Links', 'Links to Shared Folder'),
     # Leave link columns and their values untouched.
     [switch]   $SkipLinkConversion,
+    # Leave the "Recent" heading in the left menu (Quick Launch).
+    [switch]   $KeepRecentNav,
+    # Title of the Quick Launch heading SharePoint adds for new lists.
+    [string]   $RecentHeading     = 'Recent',
     # -FixOnly: titles of the lists that count as QMS lists (regular expression).
     [string]   $QmsListPattern    = '^[A-Z] - ',
     # Folder for the change log. Defaults to the script's folder.
@@ -3203,6 +3213,30 @@ function Invoke-QMSLinkColumnsFix {
     return $res
 }
 
+# == Left menu: remove "Recent" ================================================
+
+# Removes the "Recent" Quick Launch heading (and the links under it) from one site.
+# Returns the number of headings removed (or that would be, with -Preview).
+function Remove-QMSRecentNav {
+    param([string]$SiteUrl, [switch]$Preview)
+    $top     = @((Invoke-SPRest -SiteUrl $SiteUrl -Path '_api/web/navigation/QuickLaunch?$select=Id,Title').results | Where-Object { $_ })
+    $removed = 0
+    foreach ($node in @($top | Where-Object { ([string]$_.Title).Trim() -eq $RecentHeading })) {
+        $children = @()
+        try {
+            $children = @((Invoke-SPRest -SiteUrl $SiteUrl -Path ('_api/web/navigation/GetNodeById({0})/Children?$select=Title' -f [int]$node.Id)).results |
+                          Where-Object { $_ } | ForEach-Object { [string]$_.Title })
+        } catch {}
+        $removed++
+        $status = if ($Preview) { 'WouldRemoveNav' } else { 'NavRemoved' }
+        Add-QMSFixLog 'RecentNav' $SiteUrl '' '' "Quick Launch '$($node.Title)'" ($children -join ', ') '' $status ''
+        if ($Preview) { continue }
+        Invoke-SPRest -SiteUrl $SiteUrl -Path ('_api/web/navigation/GetNodeById({0})' -f [int]$node.Id) -Method POST `
+            -ExtraHeaders @{ 'X-HTTP-Method' = 'DELETE'; 'IF-MATCH' = '*' } | Out-Null
+    }
+    return $removed
+}
+
 # == Target sites ==============================================================
 
 # -TargetSiteUrls plus -CsvPath rows, de-duplicated; asks for one URL when neither is given.
@@ -3286,9 +3320,10 @@ if ($FixOnly) {
     if (-not $SkipNAChoiceFix) { Write-Host "  N/A      : add '$ResetChoice' to choice columns that only offer N/A" }
     if (-not $SkipReferenceLinks) { Write-Host "  Links    : add '$ReferenceLinksColumn' to custom lists titled like '$QmsListPattern'" }
     if (-not $SkipLinkConversion) { Write-Host "  Links    : make $($LinkColumns -join ', ') rich text with clickable links (same lists)" }
+    if (-not $KeepRecentNav)      { Write-Host "  Menu     : remove the '$RecentHeading' heading from the left menu" }
     if ($DryRun) { Write-Host "`n*** DRY RUN - nothing will be written to any target ***" -ForegroundColor Magenta }
 
-    $totals = [ordered]@{ Sites = 0; SitesFailed = 0; ListsChecked = 0; ValuesFixed = 0; ValuesFailed = 0; ViewsUpdated = 0; NAColumnsFixed = 0; LinkColumnsAdded = 0; LinkColumnsConverted = 0; LinkValuesConverted = 0; DuplicateColumnsRemoved = 0; ListErrors = 0 }
+    $totals = [ordered]@{ Sites = 0; SitesFailed = 0; ListsChecked = 0; ValuesFixed = 0; ValuesFailed = 0; ViewsUpdated = 0; NAColumnsFixed = 0; LinkColumnsAdded = 0; LinkColumnsConverted = 0; LinkValuesConverted = 0; DuplicateColumnsRemoved = 0; RecentMenusRemoved = 0; ListErrors = 0 }
     foreach ($siteUrl in $sites) {
         $totals.Sites++
         Write-Host "`n  -> $siteUrl" -ForegroundColor Yellow
@@ -3370,7 +3405,22 @@ if ($FixOnly) {
                     Write-Host ("     {0,-40} {1}" -f $l.Title, ($parts -join '; ')) -ForegroundColor $color
                 }
             }
-            if (-not $found) { Write-Host "     Nothing to fix on this site." -ForegroundColor Gray }
+            if (-not $found) { Write-Host "     Nothing to fix in the lists on this site." -ForegroundColor Gray }
+
+            # Last step: drop the "Recent" heading from the left menu.
+            if (-not $KeepRecentNav) {
+                try {
+                    $rn = Remove-QMSRecentNav -SiteUrl $siteUrl -Preview:$DryRun
+                    if ($rn) {
+                        $totals.RecentMenusRemoved += $rn
+                        $verb = if ($DryRun) { 'would remove' } else { 'removed' }
+                        Write-Host "     Menu: $verb the '$RecentHeading' heading from the left menu" -ForegroundColor Green
+                    }
+                } catch {
+                    $totals.ListErrors++
+                    Write-Warning "     Menu: could not remove '$RecentHeading': $_"
+                }
+            }
         } catch {
             $totals.SitesFailed++
             Add-QMSFixLog 'Site' $siteUrl '' '' '' '' '' 'Failed' "$_"
@@ -4027,6 +4077,20 @@ foreach ($rawTarget in $TargetSiteUrls) {
                     $result.Errors.Add("Navigation: $_")
                     Write-Warning "     Nav    FAIL: $_"
                 }
+            }
+        }
+
+        # -- Left menu: remove the "Recent" heading (last step) -----------------
+        if (-not $KeepRecentNav) {
+            try {
+                $rn = Remove-QMSRecentNav -SiteUrl $targetUrl -Preview:$DryRun
+                if ($rn) {
+                    $verb = if ($DryRun) { 'would remove' } else { 'removed' }
+                    Write-Host "     Menu   OK : $verb the '$RecentHeading' heading from the left menu" -ForegroundColor Green
+                }
+            } catch {
+                $result.Errors.Add("Menu '$RecentHeading': $_")
+                Write-Warning "     Menu   FAIL: could not remove '$RecentHeading': $_"
             }
         }
 

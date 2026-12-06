@@ -63,6 +63,8 @@ The output shows, for each list, what would change:
   - the "Reference Links" column added
   - link columns (FileLinks, Links, More Links, Links to Shared Folder)
     converted to clickable links
+  - last step: the "Recent" heading removed from the left menu
+    (add -KeepRecentNav to keep it)
 
 A file QMS-Fix-Changes-<date-time>.csv is saved in the same folder with every
 old and new value. Review it before applying.
@@ -132,6 +134,8 @@ What gets created:
   - "Not Applicable" with both N/A and Applicable
   - a "Reference Links" column in every list, and the link columns as rich
     text with clickable links
+  - last step: the "Recent" heading SharePoint adds to the left menu is
+    removed (the lists stay under the QMS heading)
 
 
 SEVERAL NEW PROJECTS AT ONCE
