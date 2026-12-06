@@ -2951,27 +2951,54 @@ function Get-LinkHref {
     return $Address
 }
 
-# Plain text -> HTML: text kept (encoded), line breaks kept, URLs / UNC paths made clickable.
+# Makes the addresses in a piece of HTML-safe text clickable.
+# "Name (https://server/Shared Documents/a b.xlsx)" -> the whole bracketed address, spaces
+# included, becomes the link (QMS values are written this way). Other addresses end at the
+# first space. Handles http(s)://, www. and \\server\share.
+function Add-LinksToText {
+    param([string]$Text)
+    $evaluator = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($m)
+        if ($m.Groups['p'].Success) {
+            $u = $m.Groups['p'].Value.Trim(); $pre = '('; $tail = ')'
+        } else {
+            $u = $m.Groups['b'].Value; $pre = ''; $tail = ''
+            while ($u.Length -gt 1 -and '.,;:)]!?'.IndexOf($u[$u.Length - 1]) -ge 0) {
+                $tail = $u.Substring($u.Length - 1) + $tail
+                $u    = $u.Substring(0, $u.Length - 1)
+            }
+        }
+        $href = (Get-LinkHref ([System.Net.WebUtility]::HtmlDecode($u))) -replace ' ', '%20'
+        return ('{0}<a href="{1}" target="_blank">{2}</a>{3}' -f $pre, [System.Net.WebUtility]::HtmlEncode($href), $u, $tail)
+    }
+    $pattern = '(?i)\((?<p>\s*(?:https?://|\\\\|www\.)[^()<>"\r\n]+)\)|(?<b>(?:https?://|\\\\|www\.)[^\s<>"]+)'
+    return [regex]::Replace($Text, $pattern, $evaluator)
+}
+
+# Plain text -> HTML: text kept (encoded), line breaks kept, addresses made clickable.
 function ConvertTo-LinkHtml {
     param([string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text)) { return $Text }
-    $evaluator = [System.Text.RegularExpressions.MatchEvaluator] {
-        param($m)
-        $u = $m.Value; $tail = ''
-        while ($u.Length -gt 1 -and '.,;:)]!?'.IndexOf($u[$u.Length - 1]) -ge 0) {
-            $tail = $u.Substring($u.Length - 1) + $tail
-            $u    = $u.Substring(0, $u.Length - 1)
-        }
-        $href = Get-LinkHref ([System.Net.WebUtility]::HtmlDecode($u))
-        return ('<a href="{0}" target="_blank">{1}</a>{2}' -f [System.Net.WebUtility]::HtmlEncode($href), $u, $tail)
-    }
     $lines = foreach ($line in ($Text.Trim() -split "\r?\n")) {
-        $enc = [System.Net.WebUtility]::HtmlEncode($line.TrimEnd())
-        [regex]::Replace($enc, '(?i)(https?://[^\s<>"]+|\\\\[^\s<>"]+|www\.[^\s<>"]+)', $evaluator)
+        Add-LinksToText ([System.Net.WebUtility]::HtmlEncode($line.TrimEnd()))
     }
     return '<div>' + ($lines -join '<br>') + '</div>'
 }
 
+# HTML value without links (e.g. old plain text that SharePoint now returns wrapped in
+# <div class="ExternalClass...">) -> same HTML with the addresses in its text made clickable
+# and its line breaks kept. Tags are left as they are. Returns the value unchanged when it
+# already contains a link.
+function Add-LinksToHtml {
+    param([string]$Html)
+    if ([string]::IsNullOrWhiteSpace($Html) -or $Html -match '<\s*a\s') { return $Html }
+    $parts = [regex]::Split($Html, '(<[^>]+>)')
+    $out = foreach ($part in $parts) {
+        if ($part.StartsWith('<') -or -not $part.Trim()) { $part; continue }
+        (Add-LinksToText $part.Trim("`r", "`n")) -replace "\r?\n", '<br>'
+    }
+    return ($out -join '')
+}
 # Hyperlink value -> HTML link (description as text).
 function ConvertTo-UrlHtml {
     param([string]$Url, [string]$Description)
@@ -3069,8 +3096,11 @@ function Invoke-QMSLinkColumnsFix {
                 $pr = $item.PSObject.Properties[$rn]
                 if (-not $pr -or $null -eq $pr.Value) { continue }
                 $old = [string]$pr.Value
-                if ([string]::IsNullOrWhiteSpace($old) -or (Test-LooksLikeHtml $old)) { continue }
-                $new = ConvertTo-LinkHtml $old
+                if ([string]::IsNullOrWhiteSpace($old)) { continue }
+                # Once the column is rich text SharePoint returns old plain values wrapped in a
+                # <div>; those still need their links. Values that already have a link are left.
+                $new = if (Test-LooksLikeHtml $old) { Add-LinksToHtml $old } else { ConvertTo-LinkHtml $old }
+                if ($new -ceq $old) { continue }
                 $itemId = [string]$item.Id
                 if ($Preview) { $res.Values++; Add-QMSFixLog 'LinkValue' $SiteUrl $ListTitle $itemId $internal $old $new 'WouldConvert' ''; continue }
                 try {
@@ -3647,9 +3677,10 @@ if (-not $SkipLinkConversion) {
                     $r['Value'] = ConvertTo-UrlHtml ([string]$r['Value']) ([string]$r['Desc'])
                     $r['Kind']  = 'plain'
                     $lcVals++
-                } elseif ([string]$r['Kind'] -eq 'plain' -and $r['Value'] -is [string] -and -not (Test-LooksLikeHtml $r['Value'])) {
-                    $r['Value'] = ConvertTo-LinkHtml $r['Value']
-                    $lcVals++
+                } elseif ([string]$r['Kind'] -eq 'plain' -and $r['Value'] -is [string] -and -not [string]::IsNullOrWhiteSpace($r['Value'])) {
+                    $v = [string]$r['Value']
+                    $n = if (Test-LooksLikeHtml $v) { Add-LinksToHtml $v } else { ConvertTo-LinkHtml $v }
+                    if ($n -cne $v) { $r['Value'] = $n; $lcVals++ }
                 }
             }
         }
